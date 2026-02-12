@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>出庫リスト PDF→CSV（金物在庫）</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:20px}
+    h1{font-size:18px;margin:0 0 12px}
+    .uploader{border:2px dashed #999;border-radius:8px;padding:18px;text-align:center;color:#555}
+    .uploader.hover{border-color:#0b5;color:#0b5;background:#f6fff6}
+    .row{display:flex;gap:8px;align-items:center;margin:12px 0}
+    button{padding:8px 12px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    table{border-collapse:collapse;width:100%;margin-top:12px;font-size:13px}
+    th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;white-space:nowrap}
+    thead th{background:#fafafa}
+    #meta{font-size:12px;color:#666;margin-top:6px}
+  </style>
+  <script src="https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+  <script src="https://unpkg.com/tesseract.js@5.0.3/dist/tesseract.min.js"></script>
+  <script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+  </script>
+</head>
+<body>
+  <h1>出庫リスト PDF→CSV（金物在庫）</h1>
+
+  <div id="drop" class="uploader">
+    ここにPDFをドロップ（または選択）
+    <div class="row" style="justify-content:center">
+      <input id="file" type="file" accept="application/pdf">
+    </div>
+  </div>
+
+  <div class="row">
+    <label><input id="useOcr" type="checkbox"> OCRモード</label>
+    <select id="ocrLang"><option value="eng" selected>英数字</option><option value="jpn">日本語</option></select>
+    <button id="download" type="button" disabled>CSVダウンロード</button>
+    <div id="meta"></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>WBS_S</th>
+        <th>WBS_C</th>
+        <th>品目コード</th>
+        <th>数量</th>
+        <th>保管場所</th>
+        <th>取込日時</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+<script>
+const RE_S = /\bS\d{2}-\d{4}\b/;
+const RE_C = /\bC\d{7}\b/;
+const RE_ITEM7 = /\b\d{7}\b/g;
+const RE_DEC = /\b\d+(?:[.,]\d+)\b/g;
+const RE_4D = /\b\d{4}\b/g;
+
+let parsedRows = [];
+const HEADER_MAP = {
+  WBS: ['WBS番号','WBS 番号','WBS'],
+  ITEM: ['品目コード','品目ｺｰﾄﾞ'],
+  QTY: ['数量','出庫数量'],
+  LOC: ['保管場所']
+};
+
+// ========== UI ==========
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+const meta = document.getElementById('meta');
+const downloadBtn = document.getElementById('download');
+const tbody = document.getElementById('rows');
+const useOcr = document.getElementById('useOcr');
+const ocrLang = document.getElementById('ocrLang');
+
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('hover'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('hover'));
+drop.addEventListener('drop', async e => {
+  e.preventDefault(); drop.classList.remove('hover');
+  const f = e.dataTransfer.files?.[0]; if (f) await handleFile(f);
+});
+fileInput.addEventListener('change', async e => {
+  const f = e.target.files?.[0]; if (f) await handleFile(f);
+});
+
+downloadBtn.addEventListener('click', () => {
+  if (!parsedRows.length) return;
+  const csv = toCSV(parsedRows);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `export_${tsFileSafe(new Date())}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 500);
+});
+
+// ========== Core ==========
+async function handleFile(file) {
+  parsedRows = [];
+  tbody.innerHTML = '';
+  meta.textContent = '解析中...';
+  downloadBtn.disabled = true;
+
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+
+  if (useOcr && useOcr.checked) {
+    for (let p = 1; p <= pdf.numPages; p++) {
+      meta.textContent = `OCR中... ${p}/${pdf.numPages}`;
+      const page = await pdf.getPage(p);
+      const viewport = page.getViewport({ scale: 2 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      const ctx = canvas.getContext('2d');
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      const lang = (ocrLang && ocrLang.value) ? ocrLang.value : 'eng';
+      const result = await Tesseract.recognize(canvas, lang);
+      const tokens = (result.data.words || []).map(w => ({ x: w.bbox.x0, y: w.bbox.y0, str: w.text }));
+      const rowsA = parsePageByAnchors(tokens);
+      if (rowsA.length) {
+        for (const r of rowsA) parsedRows.push(r);
+      } else {
+        const lines = result.data.text.split(/\r?\n/).map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+        for (const t of lines) {
+          const row = extractRow(t);
+          if (row) parsedRows.push(row);
+        }
+      }
+    }
+  } else {
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const content = await page.getTextContent();
+      const tokens = content.items.map(it => { const t = it.transform; return { x: t[4], y: t[5], str: it.str }; });
+      const rowsA = parsePageByAnchors(tokens);
+      if (rowsA.length) {
+        for (const r of rowsA) parsedRows.push(r);
+      } else {
+        const lines = groupLines(content.items);
+        for (const line of lines) {
+          const text = lineToText(line);
+          const row = extractRow(text);
+          if (row) parsedRows.push(row);
+        }
+      }
+    }
+  }
+
+  renderRows(parsedRows);
+  meta.textContent = `ページ: ${pdf.numPages} | 行: ${parsedRows.length} | 取込: ${nowStr()}`;
+  downloadBtn.disabled = parsedRows.length === 0;
+}
+
+function groupLines(items) {
+  const yTol = 2;
+  const map = new Map();
+  for (const it of items) {
+    const t = it.transform; const x = t[4]; const y = t[5];
+    const key = Math.round(y / yTol) * yTol;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push({ x, str: it.str });
+  }
+  const lines = [...map.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([_, toks]) => toks.sort((a, b) => a.x - b.x));
+  return lines;
+}
+function groupTokensByY(tokens) {
+  const yTol = 3;
+  const map = new Map();
+  for (const it of tokens) {
+    const key = Math.round(it.y / yTol) * yTol;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(it);
+  }
+  const lines = [...map.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([_, toks]) => toks.sort((a, b) => a.x - b.x));
+  return lines;
+}
+function parseFromColumns(cols, lineText) {
+  let s = (cols.WBS || '').match(RE_S); s = s ? s[0] : '';
+  let c = (cols.WBS || '').match(RE_C); c = c ? c[0] : '';
+  if (!s || !c) {
+    const m = lineText.match(/\b(S\d{2}-\d{4}).*?(C\d{7})\b/);
+    if (m) { s = m[1]; c = m[2]; }
+  }
+  if (!s || !c) return null;
+  let item = (cols.ITEM || '').match(RE_ITEM7); item = item ? item[0] : '';
+  if (!item) { const m = lineText.match(RE_ITEM7); if (m) item = m[0]; }
+  let qty = '';
+  const q1 = (cols.QTY || '').match(RE_DEC) || [];
+  const q2 = (lineText || '').match(RE_DEC) || [];
+  const qs = q1.concat(q2);
+  if (qs.length) qty = String(qs[qs.length - 1]).replace(',', '.');
+  let loc = '';
+  const l1 = (cols.LOC || '').match(RE_4D) || [];
+  const l2 = (lineText || '').match(RE_4D) || [];
+  const ls = l1.concat(l2);
+  if (ls.length) loc = ls[ls.length - 1];
+  if (qty) qty = (qty.startsWith('-') ? qty : ('-' + qty));
+  return [s, c, item, qty, loc, nowStr()];
+}
+function parsePageByAnchors(tokens) {
+  const lines = groupTokensByY(tokens);
+  let bestIdx = -1; let bestAnchors = {};
+  for (let i = 0; i < lines.length; i++) {
+    const toks = lines[i];
+    const found = {};
+    for (const tk of toks) {
+      for (const [k, labels] of Object.entries(HEADER_MAP)) {
+        if (labels.some(lbl => tk.str.includes(lbl))) {
+          found[k] = tk.x;
+        }
+      }
+    }
+    if (Object.keys(found).length >= 3 && Object.keys(found).length > Object.keys(bestAnchors).length) {
+      bestAnchors = found; bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return [];
+  const sorted = Object.entries(bestAnchors).sort((a,b)=>a[1]-b[1]);
+  const keys = sorted.map(([k])=>k);
+  const xs = sorted.map(([,x])=>x);
+  const bounds = [];
+  for (let i=0;i<xs.length-1;i++) bounds.push((xs[i]+xs[i+1])/2);
+  const rows = [];
+  for (let li = bestIdx + 1; li < lines.length; li++) {
+    const toks = lines[li];
+    const cols = { WBS:'', ITEM:'', QTY:'', LOC:'' };
+    for (const t of toks) {
+      let idx = 0; while (idx < bounds.length && t.x >= bounds[idx]) idx++;
+      const key = keys[idx];
+      if (key) cols[key] += (cols[key] ? ' ' : '') + t.str;
+    }
+    const lineText = toks.map(t=>t.str).join(' ');
+    const row = parseFromColumns(cols, lineText);
+    if (row) rows.push(row);
+  }
+  return rows;
+}
+function lineToText(tokens) {
+  return tokens.map(t => t.str).join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function extractRow(text) {
+  const s = (text.match(RE_S) || [])[0] || '';
+  const c = (text.match(RE_C) || [])[0] || '';
+  if (!s || !c) return null;
+
+  const cIndex = c ? text.indexOf(c) : -1;
+  // 品目コード（7桁）: Cの直後7桁は除外
+  let item = '';
+  const mAll = [...text.matchAll(RE_ITEM7)];
+  for (const m of mAll) {
+    const idx = m.index;
+    const before = idx > 0 ? text[idx - 1] : '';
+    const overlapsC = cIndex >= 0 && idx >= cIndex && idx < cIndex + c.length;
+    if (!overlapsC && before !== 'C') { item = m[0]; break; }
+  }
+
+  // 数量: 行内の最後の小数（例 1.000, 5.833）。カンマ小数にも対応
+  let qty = '';
+  const decs = [...text.matchAll(RE_DEC)];
+  if (decs.length) qty = decs[decs.length - 1][0].replace(',', '.');
+
+  // 保管場所: 数量の後ろに現れる最後の4桁数字を優先
+  let loc = '';
+  const qtyIdx = qty ? text.lastIndexOf(qty) : -1;
+  const locs = [...text.matchAll(RE_4D)];
+  let cand = '';
+  for (const m of locs) cand = m[0]; // 最後の4桁
+  if (cand) {
+    const candIdx = text.lastIndexOf(cand);
+    if (qtyIdx >= 0 && candIdx > qtyIdx) loc = cand;
+    else {
+      // 数量が拾えなかった場合などは最後の4桁をそのまま
+      loc = cand;
+    }
+  }
+
+  // 数量は必ずマイナス化
+  if (qty) qty = (qty.startsWith('-') ? qty : ('-' + qty));
+
+  const ts = nowStr();
+  return [s, c, item, qty, loc, ts];
+}
+
+function renderRows(rows) {
+  tbody.innerHTML = '';
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    for (const v of r) {
+      const td = document.createElement('td');
+      td.textContent = v ?? '';
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+function toCSV(rows) {
+  const head = ['WBS_S','WBS_C','品目コード','数量','保管場所','取込日時'];
+  const esc = s => `"${String(s ?? '').replace(/"/g,'""')}"`;
+  const lines = [head.map(esc).join(',')]
+    .concat(rows.map(r => r.map(esc).join(',')));
+  return '\uFEFF' + lines.join('\r\n'); // UTF-8 BOM + CRLF
+}
+
+function nowStr() {
+  const d = new Date();
+  const P = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}/${P(d.getMonth()+1)}/${P(d.getDate())}/${P(d.getHours())}:${P(d.getMinutes())}:${P(d.getSeconds())}`;
+}
+function tsFileSafe(d){
+  const P = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}${P(d.getMonth()+1)}${P(d.getDate())}_${P(d.getHours())}${P(d.getMinutes())}${P(d.getSeconds())}`;
+}
+
+function parsePageByAnchors(tokens) {
+  const lines = groupTokensByY(tokens);
+  let bestAnchors = {};
+  let bestScore = 0;
+  let bestLineIndex = -1;
+
+  // 1. ヘッダー行の特定（黒線の下の行を探す）
+  for (let i = 0; i < Math.min(10, lines.length); i++) {
+    const toks = lines[i];
+    const found = {};
+    let score = 0;
+    
+    // 見出しの可能性をスコアリング（黒線の下の行を優先）
+    for (const tk of toks) {
+      for (const [k, labels] of Object.entries(HEADER_MAP)) {
+        if (labels.some(lbl => tk.str.includes(lbl))) {
+          found[k] = { x: tk.x, y: tk.y, str: tk.str };
+          score += 1;
+        }
+      }
+    }
+    
+    // スコアが同じ場合、より下の行を優先（黒線の下の行を優先）
+    if (score > bestScore || (score === bestScore && i > bestLineIndex)) {
+      bestAnchors = found;
+      bestScore = score;
+      bestLineIndex = i;
+    }
+  }
+
+  if (Object.keys(bestAnchors).length < 2) return [];  // 見出しが2つ未満の場合はスキップ
+
+  // 2. 列の境界を決定（黒線の位置を考慮）
+  const sortedAnchors = Object.entries(bestAnchors)
+    .sort((a, b) => a[1].x - b[1].x)
+    .map(([k, v]) => ({ key: k, ...v }));
+
+  const xRanges = [];
+  for (let i = 0; i < sortedAnchors.length; i++) {
+    const current = sortedAnchors[i];
+    const next = sortedAnchors[i + 1];
+    const start = current.x - 20;  // 左側の余白を広めに
+    const end = next ? (current.x + next.x) / 2 : current.x + 150;  // 右側も広めに
+    xRanges.push({
+      start,
+      end,
+      key: current.key,
+      center: current.x
+    });
+  }
+
+  // 3. データ行の抽出（黒線の下の行から開始）
+  const rows = [];
+  const headerY = sortedAnchors[0].y;
+  const yTolerance = 30;  // 黒線の太さを考慮して余裕を持たせる
+
+  for (let i = bestLineIndex + 1; i < lines.length; i++) {
+    const line = lines[i];
+    
+    // 黒線の下の行から処理を開始
+    if (line[0]?.y < headerY) continue;
+    
+    const cols = {};
+    for (const tok of line) {
+      // 各トークンがどの列に属するかを判定
+      for (let j = 0; j < xRanges.length; j++) {
+        const range = xRanges[j];
+        if (tok.x >= range.start && tok.x < range.end) {
+          const colName = range.key;
+          if (!cols[colName]) cols[colName] = '';
+          cols[colName] += (cols[colName] ? ' ' : '') + tok.str;
+          break;
+        }
+      }
+    }
+
+    // 有効な行かチェック
+    const lineText = line.map(t => t.str).join(' ');
+    const row = parseFromColumns(cols, lineText);
+    
+    if (row) {
+      rows.push(row);
+    }
+  }
+
+  return rows;
+}
+
+// Google Cloud Vision APIを使用したOCR処理
+async function recognizeWithGoogleVision(canvas) {
+  // APIキーは環境変数か設定ファイルから取得することを推奨
+  const API_KEY = 'YOUR_GOOGLE_API_KEY';
+  const API_URL = `https://vision.googleapis.com/v1/images:annotate?key=${API_KEY}`;
+  
+  // キャンバスから画像データを取得
+  const imageData = canvas.toDataURL('image/jpeg', 0.9).split(',')[1];
+  
+  const request = {
+    requests: [{
+      image: { content: imageData },
+      features: [
+        { type: 'DOCUMENT_TEXT_DETECTION' },  // ドキュメント向け（テーブル認識あり）
+        { type: 'TEXT_DETECTION' }           // 一般的なテキスト認識
+      ],
+      imageContext: {
+        languageHints: ['ja', 'en'],
+        textDetectionParams: {
+          enableTextDetectionConfidenceScore: true
+        }
+      }
+    }]
+  };
+
+  try {
+    const response = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request)
+    });
+    
+    if (!response.ok) {
+      throw new Error(`API Error: ${response.status}`);
+    }
+    
+    const result = await response.json();
+    return parseVisionResponse(result);
+  } catch (error) {
+    console.error('AI-OCR Error:', error);
+    throw error;
+  }
+}
+
+// レスポンスのパース処理
+function parseVisionResponse(response) {
+  const fullText = response.responses[0].fullTextAnnotation?.text || '';
+  const pages = response.responses[0].fullTextAnnotation?.pages || [];
+  
+  // ページごとに処理
+  const results = pages.flatMap(page => {
+    // ブロック→段落→単語→シンボルの階層でテキストを抽出
+    return page.blocks.flatMap(block => {
+      return block.paragraphs.flatMap(paragraph => {
+        const words = paragraph.words.map(word => { 
+          return word.symbols.map(s => s.text).join('');
+        }).join('');
+        
+        // バウンディングボックス情報を保持
+        const vertices = paragraph.boundingBox.vertices;
+        const y = vertices[0].y || 0;
+        
+        return {
+          text: words,
+          y: y,
+          confidence: paragraph.confidence
+        };
+      });
+    });
+  });
+
+  // Y座標でソートして行を復元
+  results.sort((a, b) => a.y - b.y);
+  return results.map(r => r.text);
+}
+</script>
+</body>
+</html>
